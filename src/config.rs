@@ -1,9 +1,10 @@
-use std::{collections::BTreeMap, fmt, fs, path::PathBuf};
 use std::collections::btree_map::Iter;
+use std::io::Write;
 use std::marker::PhantomData;
+use std::{collections::BTreeMap, fmt, fs, path::PathBuf};
 
-use serde::{Deserialize, Deserializer, Serialize};
 use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use snafu::ResultExt;
 
 use super::error::*;
@@ -42,12 +43,45 @@ impl Config {
     }
 
     /// Writes the current Config to file.
+    ///
+    /// The serialized config is written to a sibling temp file first and then
+    /// renamed over the destination, so a crash mid-write cannot leave a
+    /// truncated config behind: readers see either the complete old or the
+    /// complete new contents. An existing destination's permissions are
+    /// carried over to the replacement.
     pub fn write(&self, path: &PathBuf) -> PierResult<()> {
         let config_string = toml::to_string_pretty(&self).context(TomlSerialize)?;
 
-        fs::write(path, config_string).context(ConfigWrite { path })?;
+        let temp_path = path.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
 
-        Ok(())
+        let write_result = (|| -> PierResult<()> {
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+                .context(ConfigWrite { path })?;
+            file.write_all(config_string.as_bytes())
+                .context(ConfigWrite { path })?;
+            file.sync_all().context(ConfigWrite { path })?;
+            if let Ok(metadata) = fs::metadata(path) {
+                let permissions = metadata.permissions();
+                fs::set_permissions(&temp_path, permissions).context(ConfigWrite { path })?;
+            }
+            fs::rename(&temp_path, path).context(ConfigWrite { path })?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = fs::remove_file(&temp_path);
+        }
+        write_result
     }
 
     pub fn from(path: &PathBuf) -> PierResult<Self> {
@@ -90,20 +124,19 @@ impl Scripts {
 }
 
 struct ScriptsVisitor {
-    marker: PhantomData<fn() -> Scripts>
+    marker: PhantomData<fn() -> Scripts>,
 }
 
 impl ScriptsVisitor {
     fn new() -> Self {
         ScriptsVisitor {
-            marker: PhantomData
+            marker: PhantomData,
         }
     }
 }
 // Gives us an iterating over map entries during deserialization process where we can access entry
 // key and modify the script to populate alias.
-impl<'de> Visitor<'de> for ScriptsVisitor
-{
+impl<'de> Visitor<'de> for ScriptsVisitor {
     type Value = Scripts;
 
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
@@ -111,8 +144,8 @@ impl<'de> Visitor<'de> for ScriptsVisitor
     }
 
     fn visit_map<M>(self, mut access: M) -> Result<Self::Value, M::Error>
-        where
-            M: MapAccess<'de>,
+    where
+        M: MapAccess<'de>,
     {
         let mut map = Scripts(BTreeMap::new());
 
@@ -125,11 +158,10 @@ impl<'de> Visitor<'de> for ScriptsVisitor
     }
 }
 // Custom serde deserialization
-impl<'de> Deserialize<'de> for Scripts
-{
+impl<'de> Deserialize<'de> for Scripts {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-        where
-            D: Deserializer<'de>,
+    where
+        D: Deserializer<'de>,
     {
         deserializer.deserialize_map(ScriptsVisitor::new())
     }
